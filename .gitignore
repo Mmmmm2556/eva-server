@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pyo
+users.json
+test_users.json
+test_extra_users.json
