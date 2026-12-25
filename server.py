@@ -31,6 +31,7 @@ from protocol import (
     CMD_GROUP_NAME_OP,
     CMD_KEEP_ALIVE,
     CMD_LOGIN,
+    CMD_LOGIN_0F15,
     CMD_LOGOUT,
     CMD_MEMO_OP,
     CMD_MODIFY_INFO,
@@ -315,7 +316,7 @@ class EvaServerCore:
         if pkt.command == CMD_PRE_SESSION_KEY:
             self._handle_pre_session_key(pkt, send_fn)
             return
-        if pkt.command == CMD_LOGIN:
+        if pkt.command in (CMD_LOGIN, CMD_LOGIN_0F15):
             self._handle_login(pkt, addr, is_tcp, send_fn)
             return
 
@@ -605,13 +606,20 @@ class EvaServerCore:
             self._finish_login(pkt, user, addr, is_tcp, login_mode, send_fn, reply_size=284)
             return
 
-        # QQ2006 / Eva (0x0F5F): body = iniKey(16) + TEA(449B, iniKey)
+        # QQ2006 / Eva (0x0F5F) & 0x0F15 (0x0018): body = iniKey(16) + TEA(login_data, iniKey)
         if len(pkt.body) < 32:
             return
         ini_key = pkt.body[:16]
         login_data = qq_decrypt(pkt.body[16:], ini_key)
         if not login_data or len(login_data) < 32:
-            log.warning("Login decrypt failed for QQ=%d", pkt.qq_num)
+            log.warning(
+                "Login decrypt failed for QQ=%d (ver=0x%04X, cmd=0x%04X, body=%dB, head=%s)",
+                pkt.qq_num,
+                pkt.version,
+                pkt.command,
+                len(pkt.body),
+                pkt.body[:32].hex(),
+            )
             return
 
         auth_blob = login_data[:16]  # TEA("", passwordKey)
@@ -622,7 +630,14 @@ class EvaServerCore:
             return
 
         if qq_decrypt(auth_blob, user.pwd_key) is None:
-            log.info("Wrong password for QQ=%d", pkt.qq_num)
+            log.info(
+                "Wrong password for QQ=%d (ver=0x%04X, cmd=0x%04X, plain=%dB, head=%s)",
+                pkt.qq_num,
+                pkt.version,
+                pkt.command,
+                len(login_data),
+                login_data[:32].hex(),
+            )
             msg = encode_gb("密碼錯誤，請重新輸入")
             self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, ini_key, send_fn)
             return

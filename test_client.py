@@ -18,6 +18,7 @@ from protocol import (
     CMD_GET_USER_INFO,
     CMD_KEEP_ALIVE,
     CMD_LOGIN,
+    CMD_LOGIN_0F15,
     CMD_LOGOUT,
     CMD_PRE_SESSION_KEY,
     CMD_RECV_IM,
@@ -41,6 +42,7 @@ from protocol import (
     SEND_IM_REPLY_OK,
     SERVER_DETECT_OK,
     STATUS_LEAVE,
+    TQQ_CLIENT_0F15,
     TQQ_CLIENT_115B,
     TQQ_CLIENT_KEY,
     TQQ_CLIENT_VERSION,
@@ -360,6 +362,32 @@ async def run_integration_tests() -> None:
                 charlie.send_enc(CMD_LOGOUT, charlie.pwd_key)
             finally:
                 charlie.close()
+
+            # 3. QQ 0x0F15 login handshake with CMD 0x0018 (472B body = 16B iniKey + 456B TEA)
+            legacy = MockEvaClient(10001, "password", "127.0.0.1", port, is_tcp=False)
+            try:
+                seq = legacy._next_seq()
+                raw_tok = build_client_packet(TQQ_CLIENT_0F15, CMD_REQUEST_LOGIN_TOKEN, seq, legacy.qq, b"\x00", is_tcp=False)
+                legacy.sock.sendto(raw_tok, (legacy.host, legacy.port))
+                ver, _, _, body = legacy.recv_cmd(CMD_REQUEST_LOGIN_TOKEN)
+                assert ver == TQQ_CLIENT_0F15 and body[0] == LOGIN_TOKEN_OK
+
+                login_data = bytearray(441)  # 441B plain -> 456B TEA (+ 16B iniKey = 472B body)
+                login_data[0:16] = qq_encrypt(b"", legacy.pwd_key)
+                login_data[52] = LOGIN_MODE_NORMAL
+                login_body = legacy.ini_key + qq_encrypt(bytes(login_data), legacy.ini_key)
+                assert len(login_body) == 472
+                raw_login = build_client_packet(TQQ_CLIENT_0F15, CMD_LOGIN_0F15, seq, legacy.qq, login_body, is_tcp=False)
+                legacy.sock.sendto(raw_login, (legacy.host, legacy.port))
+                ver, cmd, rseq, body = legacy.recv_cmd(CMD_LOGIN_0F15)
+                assert ver == TQQ_CLIENT_0F15 and cmd == CMD_LOGIN_0F15 and rseq == seq
+                plain = qq_decrypt(body, legacy.pwd_key)
+                assert plain is not None and plain[0] == LOGIN_REPLY_OK and len(plain) == 184
+                legacy.session_key = plain[1:17]
+                legacy.send_enc(CMD_LOGOUT, legacy.pwd_key)
+                print("[PASS] 0x0F15 0x0018 LOGIN (472B body -> 184B plain / 200B TEA)")
+            finally:
+                legacy.close()
         finally:
             alice.close()
             bob.close()
