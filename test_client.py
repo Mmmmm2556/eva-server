@@ -18,6 +18,7 @@ from protocol import (
     CMD_KEEP_ALIVE,
     CMD_LOGIN,
     CMD_LOGOUT,
+    CMD_PRE_SESSION_KEY,
     CMD_RECV_IM,
     CMD_RECV_MSG_FRIEND_CHANGE_STATUS,
     CMD_REQUEST_LOGIN_TOKEN,
@@ -39,6 +40,7 @@ from protocol import (
     SEND_IM_REPLY_OK,
     SERVER_DETECT_OK,
     STATUS_LEAVE,
+    TQQ_CLIENT_115B,
     TQQ_CLIENT_KEY,
     TQQ_CLIENT_VERSION,
     TQQ_PACKET_TAG,
@@ -47,7 +49,7 @@ from protocol import (
     decode_gb,
     encode_gb,
 )
-from qq_crypt import file_session_key, password_key, qq_decrypt, qq_encrypt
+from qq_crypt import file_session_key, md5_bytes, password_key, qq_decrypt, qq_encrypt
 from server import run_server
 
 
@@ -284,6 +286,79 @@ async def run_integration_tests() -> None:
             alice.send_enc(CMD_LOGOUT, alice.pwd_key)
             bob.send_enc(CMD_LOGOUT, bob.pwd_key)
             print("[PASS] 0x0001 LOGOUT")
+
+            # 2. QQ2008 (0x115B) full login handshake test (Charlie = 10003, UDP)
+            charlie = MockEvaClient(10003, "password", "127.0.0.1", port, is_tcp=False)
+            try:
+                def send_08(cmd: int, body: bytes) -> int:
+                    seq = charlie._next_seq()
+                    raw = build_client_packet(TQQ_CLIENT_115B, cmd, seq, charlie.qq, body, is_tcp=False)
+                    charlie.sock.sendto(raw, (charlie.host, charlie.port))
+                    return seq
+
+                # ①② Touch (0x0091) with random rk0
+                rk0 = os.urandom(16)
+                send_08(CMD_SERVER_DETECT, rk0 + qq_encrypt(b"\x00" * 15, rk0))
+                ver, _, _, body = charlie.recv_cmd(CMD_SERVER_DETECT)
+                assert ver == TQQ_CLIENT_115B and len(body) == 16
+                assert qq_decrypt(body, rk0) == b"\x00\x00"
+                print("[PASS] QQ2008 0x0091 Touch (random rk0, 2B plain / 16B TEA)")
+
+                # ③④ PreLT (0x0062)
+                send_08(CMD_REQUEST_LOGIN_TOKEN, b"\x00")
+                _, _, _, body = charlie.recv_cmd(CMD_REQUEST_LOGIN_TOKEN)
+                assert len(body) == 26 and body[:2] == b"\x00\x18"
+                pt = body[1:]  # 1-byte len 0x18 + 24B = 25B
+                print("[PASS] QQ2008 0x0062 PreLT (26B PT)")
+
+                # ⑤⑥ LoginToken (0x00BA) with PT + R35 + random rk1
+                rk1 = os.urandom(16)
+                lt_req_plain = pt + b"\x03\x00\x05\x00\x00" + b"\x00" * 5
+                send_08(CMD_REQUEST_LOGIN_TOKEN_EX, rk1 + qq_encrypt(lt_req_plain, rk1))
+                _, _, _, body = charlie.recv_cmd(CMD_REQUEST_LOGIN_TOKEN_EX)
+                assert len(body) == 48
+                lt_plain = qq_decrypt(body, rk1)
+                assert lt_plain is not None and len(lt_plain) == 38
+                assert lt_plain[:5] == b"\x03\x00\x05\x00\x00" and lt_plain[5] == 0x20
+                lt = lt_plain[5:38]  # 33B
+                print("[PASS] QQ2008 0x00BA LoginToken (R35, 38B plain / 48B TEA)")
+
+                # ⑦⑧ PreSK (0x00DD)
+                rk2 = os.urandom(16)
+                pvs_prime = qq_encrypt(md5_bytes(b"password") + os.urandom(4), charlie.pwd_key)
+                assert len(pvs_prime) == 32
+                pre_plain = bytearray(449)
+                pre_plain[0:8] = bytes.fromhex("005f0000080401e0")
+                pre_plain[8:41] = lt
+                pre_plain[41:43] = struct.pack(">H", len(pvs_prime))
+                pre_plain[43:75] = pvs_prime
+                send_08(CMD_PRE_SESSION_KEY, rk2 + qq_encrypt(bytes(pre_plain), rk2))
+                _, _, _, body = charlie.recv_cmd(CMD_PRE_SESSION_KEY)
+                assert len(body) == 168
+                pre_resp = qq_decrypt(body, charlie.pwd_key)
+                assert pre_resp is not None and len(pre_resp) == 155
+                tt = pre_resp[75:133]  # 58B
+                tk = pre_resp[133:149] # 16B
+                assert len(tt) == 58 and tt[:2] == b"\x00\x38" and len(tk) == 16
+                print("[PASS] QQ2008 0x00DD PreSK (155B plain / 168B TEA, TT=58B, TK=16B)")
+
+                # ⑨⑩ SessionKey (0x0022) with TT(58) header + TK(16)-encrypted 495B body
+                sk_plain = bytearray(495)
+                sk_plain[2:35] = lt
+                sk_plain[35:51] = qq_encrypt(b"", charlie.pwd_key)  # PVS
+                sk_plain[88] = LOGIN_MODE_NORMAL
+                send_08(CMD_LOGIN, tt + qq_encrypt(bytes(sk_plain), tk))
+                _, _, _, body = charlie.recv_cmd(CMD_LOGIN)
+                assert len(body) == 296
+                sk_resp = qq_decrypt(body, charlie.pwd_key)
+                assert sk_resp is not None and len(sk_resp) == 284 and sk_resp[0] == LOGIN_REPLY_OK
+                charlie.session_key = sk_resp[1:17]
+                assert struct.unpack_from(">I", sk_resp, 17)[0] == 10003
+                print("[PASS] QQ2008 0x0022 SessionKey (284B plain / 296B TEA)")
+
+                charlie.send_enc(CMD_LOGOUT, charlie.pwd_key)
+            finally:
+                charlie.close()
         finally:
             alice.close()
             bob.close()

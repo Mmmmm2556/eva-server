@@ -34,6 +34,7 @@ from protocol import (
     CMD_LOGOUT,
     CMD_MEMO_OP,
     CMD_MODIFY_INFO,
+    CMD_PRE_SESSION_KEY,
     CMD_QUN_CMD,
     CMD_RECV_IM,
     CMD_RECV_MSG_FRIEND_CHANGE_STATUS,
@@ -79,9 +80,10 @@ from protocol import (
     decode_gb,
     encode_gb,
     ip_to_int,
+    is_qq2008,
     parse_client_packet,
 )
-from qq_crypt import file_session_key, password_key, qq_decrypt, qq_encrypt
+from qq_crypt import file_session_key, md5_bytes, password_key, qq_decrypt, qq_encrypt
 
 log = logging.getLogger("eva-server")
 
@@ -207,6 +209,7 @@ class EvaServerCore:
         self.users: dict[int, UserRecord] = {}
         self.sessions: dict[int, Session] = {}
         self.login_tokens: dict[int, bytes] = {}
+        self.temp_sessions: dict[bytes, tuple[int, bytes]] = {}  # TT(58B) -> (qq_num, TK(16B))
         self.load_db()
 
     def load_db(self) -> None:
@@ -297,6 +300,9 @@ class EvaServerCore:
         if pkt.command == CMD_REQUEST_LOGIN_TOKEN_EX:
             self._handle_request_login_token_ex(pkt, send_fn)
             return
+        if pkt.command == CMD_PRE_SESSION_KEY:
+            self._handle_pre_session_key(pkt, send_fn)
+            return
         if pkt.command == CMD_LOGIN:
             self._handle_login(pkt, addr, is_tcp, send_fn)
             return
@@ -355,27 +361,36 @@ class EvaServerCore:
     # ------------------------------------------------------------------
 
     def _handle_server_detect(self, pkt: ClientPacket, send_fn: Callable[[bytes], None]) -> None:
-        # Reply encrypted with TQQ_CLIENT_KEY: 0x0000 = Server Ready
-        self._reply_enc(pkt, struct.pack(">H", SERVER_DETECT_OK), TQQ_CLIENT_KEY, send_fn)
+        # 0x0091: Use client-supplied rk0 (Eva uses 0x66*16; QQ2008 uses random rk0)
+        reply_key = pkt.body[:16] if len(pkt.body) >= 16 else TQQ_CLIENT_KEY
+        self._reply_enc(pkt, struct.pack(">H", SERVER_DETECT_OK), reply_key, send_fn)
 
     def _handle_request_login_token(self, pkt: ClientPacket, send_fn: Callable[[bytes], None]) -> None:
-        # 0x0062: Plaintext reply: 0x00 + token_len(1) + token
         token = secrets.token_bytes(24)
         self.login_tokens[pkt.qq_num] = token
-        body = bytes([LOGIN_TOKEN_OK, len(token)]) + token
+        if is_qq2008(pkt.version):
+            # 0x0062 PreLT (QQ2008): 2-byte length 0x0018 + 24-byte PT (26B total)
+            body = struct.pack(">H", len(token)) + token
+        else:
+            # 0x0062 (QQ2006/Eva): 0x00 + 1-byte length + token
+            body = bytes([LOGIN_TOKEN_OK, len(token)]) + token
         self._reply(pkt, body, send_fn)
 
     def _handle_request_login_token_ex(self, pkt: ClientPacket, send_fn: Callable[[bytes], None]) -> None:
         # 0x00BA: Request has rk1(16) + TEA(data, rk1)
-        # Reply is encrypted with rk1 (Eva hardcodes rk1 = 0x66*16; official QQ2006 uses a random rk1)
-        req_type = LOGIN_TOKEN_REQUEST
+        # Reply is encrypted with rk1 (Eva hardcodes 0x66*16; official QQ2006/2008 uses random rk1)
+        req_type = 0x03 if is_qq2008(pkt.version) else LOGIN_TOKEN_REQUEST
         reply_key = TQQ_CLIENT_KEY
         if len(pkt.body) >= 32:
             req_key = pkt.body[:16]
             reply_key = req_key
             dec = qq_decrypt(pkt.body[16:], req_key)
             if dec and len(dec) >= 1:
-                req_type = dec[0]
+                if is_qq2008(pkt.version) and len(dec) >= 26:
+                    # QQ2008: PT(25) | R35(5)=03 00 05 00 00 | 0(5)
+                    req_type = dec[25]
+                else:
+                    req_type = dec[0]
 
         token = secrets.token_bytes(32)
         self.login_tokens[pkt.qq_num] = token
@@ -383,38 +398,74 @@ class EvaServerCore:
         reply_plain = struct.pack(">BHBH", req_type, 0x0005, LOGIN_TOKEN_OK, len(token)) + token
         self._reply_enc(pkt, reply_plain, reply_key, send_fn)
 
-    def _handle_login(self, pkt: ClientPacket, addr: tuple[str, int], is_tcp: bool, send_fn: Callable[[bytes], None]) -> None:
+    def _get_or_register_user(self, qq_num: int) -> UserRecord | None:
+        user = self.users.get(qq_num)
+        if user is None and self.auto_register:
+            user = UserRecord(qq_num=qq_num, password="password", nick=f"QQ{qq_num}")
+            self.users[qq_num] = user
+            self.save_db()
+            log.info("Auto-registered QQ=%d", qq_num)
+        return user
+
+    def _handle_pre_session_key(self, pkt: ClientPacket, send_fn: Callable[[bytes], None]) -> None:
+        # 0x00DD PreSK (QQ2008 0x115B):
+        # Request: rk2(16) + TEA(449B, rk2)
+        #   0..7: 00 5F 00 00 08 04 01 E0
+        #   8..40: LT(33) = 0x20 + 32B
+        #   41..74: PVS'(34) = 0x0020 + TEA(md5(pass) + 4 random bytes, M2P)
         if len(pkt.body) < 32:
             return
-        ini_key = pkt.body[:16]
-        login_data = qq_decrypt(pkt.body[16:], ini_key)
-        if not login_data or len(login_data) < 32:
-            log.warning("Login decrypt failed for QQ=%d", pkt.qq_num)
+        rk2 = pkt.body[:16]
+        pre_data = qq_decrypt(pkt.body[16:], rk2)
+        if not pre_data or len(pre_data) < 75:
+            log.warning("PreSK decrypt failed for QQ=%d", pkt.qq_num)
             return
 
-        auth_blob = login_data[:16]  # TEA("", passwordKey)
-        user = self.users.get(pkt.qq_num)
+        user = self._get_or_register_user(pkt.qq_num)
         if user is None:
-            if self.auto_register:
-                user = UserRecord(qq_num=pkt.qq_num, password="password", nick=f"QQ{pkt.qq_num}")
-                self.users[pkt.qq_num] = user
-                self.save_db()
-                log.info("Auto-registered QQ=%d", pkt.qq_num)
-            else:
-                msg = encode_gb("帳號不存在")
-                self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, ini_key, send_fn)
-                return
-
-        pwd_key = user.pwd_key
-        auth_plain = qq_decrypt(auth_blob, pwd_key)
-        if auth_plain is None:
-            log.info("Wrong password for QQ=%d", pkt.qq_num)
-            msg = encode_gb("密碼錯誤，請重新輸入")
-            self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, ini_key, send_fn)
+            msg = encode_gb("帳號不存在")
+            self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, rk2, send_fn)
             return
 
-        # Extract login mode (offset: 16 auth + 19 reserved + 16 hash + 1 no_process = 52)
-        login_mode = login_data[52] if len(login_data) > 52 else 0x0A
+        pvs_prime_len = struct.unpack_from(">H", pre_data, 41)[0]
+        pvs_prime_blob = pre_data[43 : 43 + pvs_prime_len]
+        pvs_prime_plain = qq_decrypt(pvs_prime_blob, user.pwd_key)
+        expected_md5 = md5_bytes(user.password.encode("utf-8"))
+        if pvs_prime_plain is None or len(pvs_prime_plain) < 16 or pvs_prime_plain[:16] != expected_md5:
+            log.info("PreSK wrong password for QQ=%d", pkt.qq_num)
+            msg = encode_gb("密碼錯誤，請重新輸入")
+            self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, rk2, send_fn)
+            return
+
+        tk = secrets.token_bytes(16)
+        tt = struct.pack(">H", 56) + secrets.token_bytes(56)  # 58 bytes: 00 38 + 56B
+        self.temp_sessions[tt] = (user.qq_num, tk)
+
+        # Build 155-byte PreSK_Respond plaintext encrypted with M2P (168B TEA)
+        #   *(7) | 00 20 + *(32) | 00 20 + *(32) | TT(58) | TK(16) | 0(6)
+        reply = bytearray(155)
+        reply[0] = 0x00
+        struct.pack_into(">H", reply, 7, 32)
+        reply[9:41] = secrets.token_bytes(32)
+        struct.pack_into(">H", reply, 41, 32)
+        reply[43:75] = secrets.token_bytes(32)
+        reply[75:133] = tt
+        reply[133:149] = tk
+        # reply[149:155] are already 0x00
+
+        self._reply_enc(pkt, bytes(reply), user.pwd_key, send_fn)
+        log.info("QQ=%d PreSK (0x00DD) OK, issued TT(58B) + TK(16B)", user.qq_num)
+
+    def _finish_login(
+        self,
+        pkt: ClientPacket,
+        user: UserRecord,
+        addr: tuple[str, int],
+        is_tcp: bool,
+        login_mode: int,
+        send_fn: Callable[[bytes], None],
+        reply_size: int = 184,
+    ) -> None:
         initial_status = STATUS_INVISIBLE if login_mode == LOGIN_MODE_INVISIBLE else STATUS_ONLINE
 
         skey = secrets.token_bytes(16)
@@ -440,8 +491,9 @@ class EvaServerCore:
         )
         self.sessions[user.qq_num] = session
 
-        # Build 184-byte TQQ_LOGIN_REPLY_OK body (matches LoginReplyPacket::parseBody)
-        reply = bytearray(184)
+        # QQ2006 (0x0F5F): 184B plaintext (200B TEA)
+        # QQ2008 (0x115B): 284B plaintext (296B TEA)
+        reply = bytearray(reply_size)
         reply[0] = LOGIN_REPLY_OK
         reply[1:17] = skey
         struct.pack_into(">I", reply, 17, user.qq_num)
@@ -456,8 +508,9 @@ class EvaServerCore:
         struct.pack_into(">I", reply, 127, last_ip_int)
         struct.pack_into(">I", reply, 131, last_time)
 
-        self._reply_enc(pkt, bytes(reply), pwd_key, send_fn)
-        log.info("QQ=%d (%s) logged in successfully (status=%d)", user.qq_num, user.nick, initial_status)
+        self._reply_enc(pkt, bytes(reply), user.pwd_key, send_fn)
+        log.info("QQ=%d (%s) logged in successfully (ver=0x%04X, status=%d, reply=%dB)",
+                 user.qq_num, user.nick, pkt.version, initial_status, reply_size)
 
         # Notify online friends & flush offline messages
         self._broadcast_status(user.qq_num, initial_status)
@@ -466,6 +519,59 @@ class EvaServerCore:
                 session.push_encrypted(CMD_RECV_IM, msg_body)
             log.info("Delivered %d offline messages to QQ=%d", len(user.offline_messages), user.qq_num)
             user.offline_messages.clear()
+
+    def _handle_login(self, pkt: ClientPacket, addr: tuple[str, int], is_tcp: bool, send_fn: Callable[[bytes], None]) -> None:
+        if is_qq2008(pkt.version) and len(pkt.body) >= 58 + 16:
+            # QQ2008 (0x115B): body = TT(58) + TEA(495B, TK)
+            tt = pkt.body[:58]
+            temp = self.temp_sessions.pop(tt, None)
+            if not temp or temp[0] != pkt.qq_num:
+                log.warning("Invalid/expired TempToken for QQ=%d", pkt.qq_num)
+                return
+            _, tk = temp
+            login_data = qq_decrypt(pkt.body[58:], tk)
+            if not login_data or len(login_data) < 89:
+                log.warning("QQ2008 login decrypt failed for QQ=%d", pkt.qq_num)
+                return
+            user = self._get_or_register_user(pkt.qq_num)
+            if user is None:
+                return
+            # 0(2) | *(33) | PVS(16) | *(37) | TYPE(1) | *(406)
+            pvs_blob = login_data[35:51]
+            if qq_decrypt(pvs_blob, user.pwd_key) is None:
+                log.info("QQ2008 wrong password (PVS) for QQ=%d", pkt.qq_num)
+                msg = encode_gb("密碼錯誤，請重新輸入")
+                self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, tk, send_fn)
+                return
+            login_mode = login_data[88]
+            self._finish_login(pkt, user, addr, is_tcp, login_mode, send_fn, reply_size=284)
+            return
+
+        # QQ2006 / Eva (0x0F5F): body = iniKey(16) + TEA(449B, iniKey)
+        if len(pkt.body) < 32:
+            return
+        ini_key = pkt.body[:16]
+        login_data = qq_decrypt(pkt.body[16:], ini_key)
+        if not login_data or len(login_data) < 32:
+            log.warning("Login decrypt failed for QQ=%d", pkt.qq_num)
+            return
+
+        auth_blob = login_data[:16]  # TEA("", passwordKey)
+        user = self._get_or_register_user(pkt.qq_num)
+        if user is None:
+            msg = encode_gb("帳號不存在")
+            self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, ini_key, send_fn)
+            return
+
+        if qq_decrypt(auth_blob, user.pwd_key) is None:
+            log.info("Wrong password for QQ=%d", pkt.qq_num)
+            msg = encode_gb("密碼錯誤，請重新輸入")
+            self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, ini_key, send_fn)
+            return
+
+        # Extract login mode (offset: 16 auth + 19 reserved + 16 hash + 1 no_process = 52)
+        login_mode = login_data[52] if len(login_data) > 52 else 0x0A
+        self._finish_login(pkt, user, addr, is_tcp, login_mode, send_fn, reply_size=184)
 
     # ------------------------------------------------------------------
     # Authenticated handlers

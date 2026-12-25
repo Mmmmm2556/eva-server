@@ -13,8 +13,8 @@
 | **Eva (`MagicGroup/eva`)** | `0x0F5F` | ✅ 完全相容 | 預設目標客戶端（`TQQ_CLIENT_VERSION`） |
 | **官方 Windows QQ2006 正式版** | `0x0F5F` | ⚠️ 部分相容 | 框架、TEA 加密與核心指令一致；`0x00BA` 驗證碼已直接放行，未額外檢查 `qq.exe` MD5 / UUID |
 | **QQ2006 Beta 3** | `0x0F4B` | ⚠️ 理論相容 | 框架與加解密相同，登入資料長度為 `456`（正式版為 `449`） |
-| **QQ2007 ~ QQ2009** | `0x1xxx+` | ❌ 不相容 | 登入流程改版（ECDH 金鑰交換與 TLV 結構） |
-| **現代 QQ / NTQQ / QQ9** | — | ❌ 不相容 | 完全不同的通訊協定與加密體系 |
+| **QQ2008（普通登入）** | `0x115B` | ✅ 登入流程已支援 | 支援 `0x0091`（動態 `rk₀`）、`0x0062`（26B `PT`）、`0x00BA`（`R₃₅`）、`0x00DD`（`PreSK`、`TT(58)`/`TK(16)`）與 `0x0022`（284B 回應 / 296B TEA） |
+| **QQ2009+ / NTQQ / QQ9** | — | ❌ 不相容 | 完全不同的通訊協定與加密體系 |
 
 ---
 
@@ -135,8 +135,9 @@ sequenceDiagram
 | --- | --- | --- | --- | --- |
 | `0x0091` | `SERVER_DETECT` | `TQQ_CLIENT_KEY` | 雙向 | 回覆 `0x0000` 表示伺服器就緒 |
 | `0x0062` | `REQUEST_LOGIN_TOKEN` | 明文 | 雙向 | 核發 24-byte 隨機登入 Token |
-| `0x00BA` | `REQUEST_LOGIN_TOKEN_EX` | 請求自帶 `rk₁` | 雙向 | 使用 `rk₁` 加密回覆 32-byte `LoginToken`（解密 38B / TEA 48B），略過驗證碼 |
-| `0x0022` | `LOGIN` | `iniKey` / `passwordKey` | 雙向 | 驗證雙重 MD5 密碼，回覆 184-byte 登入資料 |
+| `0x00BA` | `REQUEST_LOGIN_TOKEN_EX` | 請求自帶 `rk₁` | 雙向 | 使用 `rk₁` 加密回覆 32-byte `LoginToken`（解密 38B / TEA 48B），相容 `R₁₅` 與 QQ2008 `R₃₅` |
+| `0x00DD` | `PRE_SESSION_KEY` (`PreSK`) | `rk₂` / `M2P` | 雙向 | QQ2008 新增：驗證 `PVS'`（`MD5(pass)+4B`），回覆 155B（TEA 168B）含 `TT(58)` + `TK(16)` |
+| `0x0022` | `LOGIN` | `iniKey`/`TK` 與 `M2P` | 雙向 | 2006 回覆 184B（TEA 200B）；2008 以 `TT(58)` 標頭 + `TK` 解密 495B，回覆 284B（TEA 296B） |
 | `0x0001` | `LOGOUT` | `sessionKey` | C→S | 移除會話並廣播 `0x0081` 離線 |
 | `0x0002` | `KEEP_ALIVE` | `sessionKey` | 雙向 | 回覆線上人數、客戶端 IP/Port、時間戳 |
 | `0x0004` | `MODIFY_INFO` | `sessionKey` | 雙向 | 依 `0x1F` 分隔更新暱稱/性別/簡介等並持久化 |
