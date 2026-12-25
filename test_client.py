@@ -174,13 +174,17 @@ async def run_integration_tests() -> None:
             assert body[0] == LOGIN_TOKEN_OK and body[1] == len(body) - 2
             print("[PASS] 0x0062 REQUEST_LOGIN_TOKEN (UDP)")
 
-            # Login token EX (0x00BA) over TCP
-            tok_req = TQQ_CLIENT_KEY + qq_encrypt(struct.pack(">BH4s", LOGIN_TOKEN_REQUEST, 0x0005, b"\x00" * 4), TQQ_CLIENT_KEY)
+            # Login token EX (0x00BA) over TCP with random rk1 (official QQ2006 behavior)
+            rk1 = os.urandom(16)
+            tok_req = rk1 + qq_encrypt(struct.pack(">BH4s", LOGIN_TOKEN_REQUEST, 0x0005, b"\x00" * 4), rk1)
             bob.send(CMD_REQUEST_LOGIN_TOKEN_EX, tok_req)
             _, _, _, body = bob.recv_cmd(CMD_REQUEST_LOGIN_TOKEN_EX)
-            tok_plain = qq_decrypt(body, TQQ_CLIENT_KEY)
-            assert tok_plain is not None and tok_plain[3] == LOGIN_TOKEN_OK
-            print("[PASS] 0x00BA REQUEST_LOGIN_TOKEN_EX (TCP)")
+            assert len(body) == 48, f"Expected 48B TEA body for 0x00BA reply, got {len(body)}"
+            tok_plain = qq_decrypt(body, rk1)
+            assert tok_plain is not None and len(tok_plain) == 38
+            assert tok_plain[3] == LOGIN_TOKEN_OK
+            assert struct.unpack_from(">H", tok_plain, 4)[0] == 32
+            print("[PASS] 0x00BA REQUEST_LOGIN_TOKEN_EX (TCP, random rk1, 32B token / 38B plain / 48B TEA)")
 
             # Wrong password test
             bad.send(CMD_LOGIN, bad.build_login_body())

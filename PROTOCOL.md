@@ -78,7 +78,7 @@
 
 | 金鑰名稱 | 長度 | 來源 / 計算方式 | 用途 |
 | --- | --- | --- | --- |
-| `TQQ_CLIENT_KEY` | 16 B | 固定為 `0x66 * 16` | `0x0091` / `0x00BA` 回應加密 |
+| `TQQ_CLIENT_KEY` / `rk₁` | 16 B | 客戶端 `0x00BA` 請求自帶（Eva 固定為 `0x66 * 16`；官方 QQ2006 為隨機 `rk₁`） | `0x0091` 加密、`0x00BA` 請求與回應動態加密 |
 | `iniKey` | 16 B | 客戶端登入封包前 16 bytes（Eva 固定 `0x01 * 16`） | `0x0022` 登入請求內層加密、錯誤訊息回應 |
 | `passwordKey` | 16 B | `MD5(MD5(password))`（雙重 MD5） | 驗證登入封包內層前 16 B、加密 `0x0022` 成功回應 |
 | `sessionKey` | 16 B | 伺服器登入成功時隨機產生 | 所有已登入指令的加解密 |
@@ -135,7 +135,7 @@ sequenceDiagram
 | --- | --- | --- | --- | --- |
 | `0x0091` | `SERVER_DETECT` | `TQQ_CLIENT_KEY` | 雙向 | 回覆 `0x0000` 表示伺服器就緒 |
 | `0x0062` | `REQUEST_LOGIN_TOKEN` | 明文 | 雙向 | 核發 24-byte 隨機登入 Token |
-| `0x00BA` | `REQUEST_LOGIN_TOKEN_EX` | 請求自帶 / `TQQ_CLIENT_KEY` | 雙向 | 直接核發 Token（略過圖形驗證碼） |
+| `0x00BA` | `REQUEST_LOGIN_TOKEN_EX` | 請求自帶 `rk₁` | 雙向 | 使用 `rk₁` 加密回覆 32-byte `LoginToken`（解密 38B / TEA 48B），略過驗證碼 |
 | `0x0022` | `LOGIN` | `iniKey` / `passwordKey` | 雙向 | 驗證雙重 MD5 密碼，回覆 184-byte 登入資料 |
 | `0x0001` | `LOGOUT` | `sessionKey` | C→S | 移除會話並廣播 `0x0081` 離線 |
 | `0x0002` | `KEEP_ALIVE` | `sessionKey` | 雙向 | 回覆線上人數、客戶端 IP/Port、時間戳 |

@@ -366,20 +366,22 @@ class EvaServerCore:
         self._reply(pkt, body, send_fn)
 
     def _handle_request_login_token_ex(self, pkt: ClientPacket, send_fn: Callable[[bytes], None]) -> None:
-        # 0x00BA: Request has client_key(16) + TEA(data, client_key)
-        # Reply is encrypted with TQQ_CLIENT_KEY (Eva decrypts with 0x66*16)
+        # 0x00BA: Request has rk1(16) + TEA(data, rk1)
+        # Reply is encrypted with rk1 (Eva hardcodes rk1 = 0x66*16; official QQ2006 uses a random rk1)
         req_type = LOGIN_TOKEN_REQUEST
+        reply_key = TQQ_CLIENT_KEY
         if len(pkt.body) >= 32:
             req_key = pkt.body[:16]
+            reply_key = req_key
             dec = qq_decrypt(pkt.body[16:], req_key)
             if dec and len(dec) >= 1:
                 req_type = dec[0]
 
-        token = secrets.token_bytes(24)
+        token = secrets.token_bytes(32)
         self.login_tokens[pkt.qq_num] = token
-        # Format: type(1) | 0x0005(2) | reply_code(1)=0x00 | token_len(2) | token
+        # Format: type(1) | 0x0005(2) | reply_code(1)=0x00 | token_len(2)=0x0020 | token(32) => 38B (48B TEA)
         reply_plain = struct.pack(">BHBH", req_type, 0x0005, LOGIN_TOKEN_OK, len(token)) + token
-        self._reply_enc(pkt, reply_plain, TQQ_CLIENT_KEY, send_fn)
+        self._reply_enc(pkt, reply_plain, reply_key, send_fn)
 
     def _handle_login(self, pkt: ClientPacket, addr: tuple[str, int], is_tcp: bool, send_fn: Callable[[bytes], None]) -> None:
         if len(pkt.body) < 32:
