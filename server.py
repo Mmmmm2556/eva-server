@@ -381,6 +381,7 @@ class EvaServerCore:
     def _handle_request_login_token(self, pkt: ClientPacket, send_fn: Callable[[bytes], None]) -> None:
         token = secrets.token_bytes(24)
         self.login_tokens[pkt.qq_num] = token
+        log.info("QQ=%d 0x0062 issued token (%dB): %s", pkt.qq_num, len(token), token.hex())
         if is_qq2008(pkt.version):
             # 0x0062 PreLT (QQ2008): 2-byte length 0x0018 + 24-byte PT (26B total)
             body = struct.pack(">H", len(token)) + token
@@ -613,22 +614,32 @@ class EvaServerCore:
         login_data = qq_decrypt(pkt.body[16:], ini_key)
         if not login_data or len(login_data) < 32:
             user_for_probe = self.users.get(pkt.qq_num)
+            qq_be = struct.pack(">I", pkt.qq_num)
             candidates: list[tuple[str, bytes]] = [
                 ("client_key(0x66)", TQQ_CLIENT_KEY),
                 ("zero_key", b"\x00" * 16),
                 ("ones_key", b"\x01" * 16),
+                ("qq_be_x4", qq_be * 4),
+                ("qq_be_pad", qq_be.ljust(16, b"\x00")),
+                ("body[4:20]", pkt.body[4:20]),
                 ("body[8:24]", pkt.body[8:24]),
                 ("body[16:32]", pkt.body[16:32]),
+                ("body[20:36]", pkt.body[20:36]),
+                ("body[-16:]", pkt.body[-16:]),
             ]
             if user_for_probe:
                 candidates.insert(0, ("pwd_key(md5x2)", user_for_probe.pwd_key))
                 candidates.insert(1, ("md5_pwd", md5_bytes(user_for_probe.password.encode("utf-8"))))
             tok = self.login_tokens.get(pkt.qq_num)
-            if tok and len(tok) >= 16:
-                candidates.append(("login_token[:16]", tok[:16]))
+            if tok:
+                if len(tok) >= 16:
+                    candidates.append(("login_token[:16]", tok[:16]))
+                    candidates.append(("login_token[-16:]", tok[-16:]))
+                candidates.append(("md5(login_token)", md5_bytes(tok)))
+                candidates.append(("md5(0018+token)", md5_bytes(b"\x00\x18" + tok)))
 
             matched = None
-            for off in (0, 8, 16, 24, 32):
+            for off in (0, 8, 16, 24, 32, 40, 48):
                 if len(pkt.body) - off < 16 or (len(pkt.body) - off) % 8 != 0:
                     continue
                 ct = pkt.body[off:]
@@ -654,11 +665,12 @@ class EvaServerCore:
                 )
             else:
                 log.warning(
-                    "Login decrypt failed for QQ=%d (ver=0x%04X, cmd=0x%04X, body=%dB, body_hex=%s)",
+                    "Login decrypt failed for QQ=%d (ver=0x%04X, cmd=0x%04X, body=%dB, token=%s, body_hex=%s)",
                     pkt.qq_num,
                     pkt.version,
                     pkt.command,
                     len(pkt.body),
+                    tok.hex() if tok else "",
                     pkt.body.hex(),
                 )
             return
