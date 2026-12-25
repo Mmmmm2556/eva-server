@@ -612,14 +612,55 @@ class EvaServerCore:
         ini_key = pkt.body[:16]
         login_data = qq_decrypt(pkt.body[16:], ini_key)
         if not login_data or len(login_data) < 32:
-            log.warning(
-                "Login decrypt failed for QQ=%d (ver=0x%04X, cmd=0x%04X, body=%dB, head=%s)",
-                pkt.qq_num,
-                pkt.version,
-                pkt.command,
-                len(pkt.body),
-                pkt.body[:32].hex(),
-            )
+            user_for_probe = self.users.get(pkt.qq_num)
+            candidates: list[tuple[str, bytes]] = [
+                ("client_key(0x66)", TQQ_CLIENT_KEY),
+                ("zero_key", b"\x00" * 16),
+                ("ones_key", b"\x01" * 16),
+                ("body[8:24]", pkt.body[8:24]),
+                ("body[16:32]", pkt.body[16:32]),
+            ]
+            if user_for_probe:
+                candidates.insert(0, ("pwd_key(md5x2)", user_for_probe.pwd_key))
+                candidates.insert(1, ("md5_pwd", md5_bytes(user_for_probe.password.encode("utf-8"))))
+            tok = self.login_tokens.get(pkt.qq_num)
+            if tok and len(tok) >= 16:
+                candidates.append(("login_token[:16]", tok[:16]))
+
+            matched = None
+            for off in (0, 8, 16, 24, 32):
+                if len(pkt.body) - off < 16 or (len(pkt.body) - off) % 8 != 0:
+                    continue
+                ct = pkt.body[off:]
+                for kname, key in candidates:
+                    dec = qq_decrypt(ct, key)
+                    if dec is not None:
+                        matched = (off, kname, key, dec)
+                        break
+                if matched:
+                    break
+
+            if matched:
+                off, kname, key, dec = matched
+                log.warning(
+                    "Login decrypt PROBE MATCH for QQ=%d (ver=0x%04X, cmd=0x%04X, off=%d, key=%s, plain=%dB, head=%s)",
+                    pkt.qq_num,
+                    pkt.version,
+                    pkt.command,
+                    off,
+                    kname,
+                    len(dec),
+                    dec[:64].hex(),
+                )
+            else:
+                log.warning(
+                    "Login decrypt failed for QQ=%d (ver=0x%04X, cmd=0x%04X, body=%dB, body_hex=%s)",
+                    pkt.qq_num,
+                    pkt.version,
+                    pkt.command,
+                    len(pkt.body),
+                    pkt.body.hex(),
+                )
             return
 
         auth_blob = login_data[:16]  # TEA("", passwordKey)
