@@ -60,8 +60,11 @@ from protocol import (
     LOGIN_MODE_INVISIBLE,
     LOGIN_REPLY_OK,
     LOGIN_REPLY_PWD_ERROR,
+    LOGIN_TOKEN_NEED_VERIFY,
     LOGIN_TOKEN_OK,
     LOGIN_TOKEN_REQUEST,
+    LOGIN_TOKEN_SUB_TYPE_2008,
+    LOGIN_TOKEN_VERIFY,
     MODIFY_DELIMIT,
     RECV_IM_TO_BUDDY,
     SEND_IM_REPLY_OK,
@@ -201,14 +204,23 @@ def default_users() -> dict[int, UserRecord]:
 
 
 class EvaServerCore:
-    def __init__(self, db_path: str, host: str, port: int, auto_register: bool = False):
+    def __init__(
+        self,
+        db_path: str,
+        host: str,
+        port: int,
+        auto_register: bool = False,
+        require_captcha: bool = False,
+    ):
         self.db_path = Path(db_path)
         self.host = host
         self.port = port
         self.auto_register = auto_register
+        self.require_captcha = require_captcha
         self.users: dict[int, UserRecord] = {}
         self.sessions: dict[int, Session] = {}
         self.login_tokens: dict[int, bytes] = {}
+        self.verify_tokens: dict[bytes, tuple[int, str]] = {}  # VT(40B) -> (qq_num, code)
         self.temp_sessions: dict[bytes, tuple[int, bytes]] = {}  # TT(58B) -> (qq_num, TK(16B))
         self.load_db()
 
@@ -376,11 +388,27 @@ class EvaServerCore:
             body = bytes([LOGIN_TOKEN_OK, len(token)]) + token
         self._reply(pkt, body, send_fn)
 
+    @staticmethod
+    def _build_captcha_png_field() -> bytes:
+        # Valid 1x1 PNG padded with a trailing tEXt/zero area to match QQ2006 diagram Png(355) = 01 61 + 353B
+        png_sig = b"\x89PNG\r\n\x1a\n"
+        ihdr = (
+            b"\x00\x00\x00\x0dIHDR"
+            b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+            b"\x90wS\xde"
+        )
+        idat = b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+        iend = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        png = png_sig + ihdr + idat + iend
+        png_353 = png.ljust(353, b"\x00")[:353]
+        return struct.pack(">H", len(png_353)) + png_353
+
     def _handle_request_login_token_ex(self, pkt: ClientPacket, send_fn: Callable[[bytes], None]) -> None:
         # 0x00BA: Request has rk1(16) + TEA(data, rk1)
-        # Reply is encrypted with rk1 (Eva hardcodes 0x66*16; official QQ2006/2008 uses random rk1)
-        req_type = 0x03 if is_qq2008(pkt.version) else LOGIN_TOKEN_REQUEST
+        # Reply is encrypted with rk1 (Eva hardcodes 0x66*16; official QQ2006/2008 uses random rk1 / rk')
+        req_type = LOGIN_TOKEN_SUB_TYPE_2008 if is_qq2008(pkt.version) else LOGIN_TOKEN_REQUEST
         reply_key = TQQ_CLIENT_KEY
+        dec: bytes | None = None
         if len(pkt.body) >= 32:
             req_key = pkt.body[:16]
             reply_key = req_key
@@ -392,9 +420,39 @@ class EvaServerCore:
                 else:
                     req_type = dec[0]
 
+        # QQ2006 captcha flow: ValidateCode_Respond (R25, 55B plain / 72B TEA)
+        # Format: R25(5) [02 00 05 00 00 or 00 00 05 00 00] | 00(2) | VC(7) | VT(41)
+        if not is_qq2008(pkt.version) and dec is not None and len(dec) >= 55 and req_type in (LOGIN_TOKEN_OK, LOGIN_TOKEN_VERIFY):
+            vc_len = dec[8]
+            vc_code = dec[9 : 9 + min(vc_len, 4)].decode("ascii", errors="ignore")
+            vt_len = dec[14]
+            vt_token = dec[15 : 15 + vt_len]
+            pending = self.verify_tokens.pop(vt_token, None)
+            if pending is not None and pending[0] == pkt.qq_num:
+                log.info("QQ=%d 0x00BA ValidateCode_Respond verified (VC=%r, VT=%dB)", pkt.qq_num, vc_code, len(vt_token))
+            else:
+                log.info("QQ=%d 0x00BA ValidateCode_Respond accepted (VC=%r, VT=%dB)", pkt.qq_num, vc_code, len(vt_token))
+            req_type = LOGIN_TOKEN_VERIFY
+
+        # Optional QQ2006 captcha challenge: ValidateCode_Request (R151, 401B plain / 416B TEA)
+        # Format: R151(5)=01 00 05 01 00 | VT(41)=0x28 + 40B | Png(355)=0x0161 + 353B
+        elif not is_qq2008(pkt.version) and self.require_captcha and req_type == LOGIN_TOKEN_REQUEST:
+            vt_token = secrets.token_bytes(40)
+            self.verify_tokens[vt_token] = (pkt.qq_num, "0000")
+            reply_plain = (
+                struct.pack(">BHBB", LOGIN_TOKEN_REQUEST, 0x0005, LOGIN_TOKEN_NEED_VERIFY, 0x00)
+                + bytes([len(vt_token)])
+                + vt_token
+                + self._build_captcha_png_field()
+            )
+            self._reply_enc(pkt, reply_plain, reply_key, send_fn)
+            log.info("QQ=%d 0x00BA sent ValidateCode_Request (R151, %dB plain)", pkt.qq_num, len(reply_plain))
+            return
+
         token = secrets.token_bytes(32)
         self.login_tokens[pkt.qq_num] = token
         # Format: type(1) | 0x0005(2) | reply_code(1)=0x00 | token_len(2)=0x0020 | token(32) => 38B (48B TEA)
+        # Matches QQ2006 diagram: R15(5)=01 00 05 00 00 | LT(33)=20 + 32B (or R25(5)=02 00 05 00 00 | LT(33))
         reply_plain = struct.pack(">BHBH", req_type, 0x0005, LOGIN_TOKEN_OK, len(token)) + token
         self._reply_enc(pkt, reply_plain, reply_key, send_fn)
 
@@ -569,7 +627,11 @@ class EvaServerCore:
             self._reply_enc(pkt, bytes([LOGIN_REPLY_PWD_ERROR]) + msg, ini_key, send_fn)
             return
 
-        # Extract login mode (offset: 16 auth + 19 reserved + 16 hash + 1 no_process = 52)
+        # Extract login mode (offset: PVS(16) + *(36) = 52; TYPE(1) = 0x0A normal or 0x28 invisible)
+        # QQ2006 diagram: PVS(16) | *(36) | TYPE(1) | *(41) | LT(33) [offset 94..126] | *(322) => 449B (464B TEA)
+        if len(login_data) >= 127 and login_data[94] == 0x20:
+            lt_matches = login_data[95:127] == self.login_tokens.get(pkt.qq_num)
+            log.debug("QQ=%d 0x0022 LT(33) present (matches_issued=%s)", pkt.qq_num, lt_matches)
         login_mode = login_data[52] if len(login_data) > 52 else 0x0A
         self._finish_login(pkt, user, addr, is_tcp, login_mode, send_fn, reply_size=184)
 
@@ -926,8 +988,20 @@ async def handle_tcp_client(core: EvaServerCore, reader: asyncio.StreamReader, w
         log.info("TCP connection closed: %s:%d", addr[0], addr[1])
 
 
-async def run_server(host: str, port: int, db_path: str, auto_register: bool) -> None:
-    core = EvaServerCore(db_path=db_path, host=host, port=port, auto_register=auto_register)
+async def run_server(
+    host: str,
+    port: int,
+    db_path: str,
+    auto_register: bool,
+    require_captcha: bool = False,
+) -> None:
+    core = EvaServerCore(
+        db_path=db_path,
+        host=host,
+        port=port,
+        auto_register=auto_register,
+        require_captcha=require_captcha,
+    )
     loop = asyncio.get_running_loop()
 
     udp_transport, _ = await loop.create_datagram_endpoint(
@@ -954,6 +1028,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000, help="Bind port for UDP & TCP (default: 8000)")
     parser.add_argument("--db", default=str(Path(__file__).parent / "users.json"), help="User database JSON path")
     parser.add_argument("--auto-register", action="store_true", help="Auto-create unknown QQ accounts with password 'password'")
+    parser.add_argument("--require-captcha", action="store_true", help="Enable QQ2006 0x00BA captcha challenge flow (R151/R25)")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
@@ -961,7 +1036,7 @@ def main() -> None:
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
-    asyncio.run(run_server(args.host, args.port, args.db, args.auto_register))
+    asyncio.run(run_server(args.host, args.port, args.db, args.auto_register, args.require_captcha))
 
 
 if __name__ == "__main__":

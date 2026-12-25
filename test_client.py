@@ -8,6 +8,7 @@ import os
 import socket
 import struct
 import time
+from pathlib import Path
 
 from protocol import (
     CHANGE_STATUS_REPLY_OK,
@@ -147,7 +148,7 @@ def run_crypto_unit_test() -> None:
 
 async def run_integration_tests() -> None:
     port = 18000
-    db_path = "/home/antigravity/eva-server/test_users.json"
+    db_path = str(Path(__file__).parent / "test_users.json")
     if os.path.exists(db_path):
         os.remove(db_path)
 
@@ -376,7 +377,93 @@ async def run_integration_tests() -> None:
             os.remove(db_path)
 
 
+async def run_qq2006_captcha_test() -> None:
+    port = 18001
+    db_path = str(Path(__file__).parent / "test_users_captcha.json")
+    if os.path.exists(db_path):
+        os.remove(db_path)
+
+    server_task = asyncio.create_task(
+        run_server("127.0.0.1", port, db_path, auto_register=False, require_captcha=True)
+    )
+    await asyncio.sleep(0.2)
+    loop = asyncio.get_running_loop()
+
+    def sync_captcha_flow() -> None:
+        client = MockEvaClient(10001, "password", "127.0.0.1", port, is_tcp=False)
+        try:
+            for r25_prefix in (b"\x02\x00\x05\x00\x00", b"\x00\x00\x05\x00\x00"):
+                # ① LoginToken_Request (R15): head(27) | rk1(7B plain -> 24B TEA) | tail(1)
+                rk1 = os.urandom(16)
+                req_plain = b"\x01\x00\x05\x00\x00\x00\x00"
+                assert len(qq_encrypt(req_plain, rk1)) == 24
+                client.send(CMD_REQUEST_LOGIN_TOKEN_EX, rk1 + qq_encrypt(req_plain, rk1))
+
+                # ② ValidateCode_Request (R151): head(7) | rk1(401B plain -> 416B TEA) | tail(1)
+                _, _, _, body = client.recv_cmd(CMD_REQUEST_LOGIN_TOKEN_EX)
+                assert len(body) == 416, f"Expected 416B TEA for R151, got {len(body)}"
+                vc_req = qq_decrypt(body, rk1)
+                assert vc_req is not None and len(vc_req) == 401
+                assert vc_req[:5] == b"\x01\x00\x05\x01\x00"
+                assert vc_req[5] == 0x28  # VT(41) = 0x28 + 40B
+                vt = vc_req[5:46]
+                png_len = struct.unpack_from(">H", vc_req, 46)[0]
+                assert png_len == 353 and vc_req[48:56] == b"\x89PNG\r\n\x1a\n"
+
+                # ③ ValidateCode_Respond (R25): head(27) | rk'(55B plain -> 72B TEA) | tail(1)
+                rk_prime = os.urandom(16)
+                vc_field = b"\x00\x04TEST\x00"  # VC(7)
+                vc_resp_plain = r25_prefix + b"\x00\x00" + vc_field + vt
+                assert len(vc_resp_plain) == 55
+                vc_resp_enc = qq_encrypt(vc_resp_plain, rk_prime)
+                assert len(vc_resp_enc) == 72
+                client.send(CMD_REQUEST_LOGIN_TOKEN_EX, rk_prime + vc_resp_enc)
+
+                # ④ LoginToken_Respond (R25): head(7) | rk'(38B plain -> 48B TEA) | tail(1)
+                _, _, _, body = client.recv_cmd(CMD_REQUEST_LOGIN_TOKEN_EX)
+                assert len(body) == 48, f"Expected 48B TEA for R25 LT reply, got {len(body)}"
+                lt_plain = qq_decrypt(body, rk_prime)
+                assert lt_plain is not None and len(lt_plain) == 38
+                assert lt_plain[:5] == b"\x02\x00\x05\x00\x00"
+                assert lt_plain[5] == 0x20
+                lt = lt_plain[5:38]  # 33B
+
+                # ⑤ SessionKey_Request: PVS(16) | *(36) | TYPE(1) | *(41) | LT(33) | *(322) => 449B (464B TEA)
+                rk2 = os.urandom(16)
+                login_data = bytearray(449)
+                login_data[0:16] = qq_encrypt(b"", client.pwd_key)
+                login_data[52] = LOGIN_MODE_NORMAL
+                login_data[94:127] = lt
+                login_enc = qq_encrypt(bytes(login_data), rk2)
+                assert len(login_enc) == 464
+                client.send(CMD_LOGIN, rk2 + login_enc)
+
+                # ⑥ SessionKey_Respond: M2P(0(1) | SK(16) | *(167)) => 184B (200B TEA)
+                _, _, _, body = client.recv_cmd(CMD_LOGIN)
+                assert len(body) == 200
+                sk_plain = qq_decrypt(body, client.pwd_key)
+                assert sk_plain is not None and len(sk_plain) == 184 and sk_plain[0] == LOGIN_REPLY_OK
+                client.session_key = sk_plain[1:17]
+                client.send_enc(CMD_LOGOUT, client.pwd_key)
+
+            print("[PASS] QQ2006 (0x0F5F) 0x00BA captcha flow (R15 -> R151 -> R25[0x02/0x00] -> LT -> 0x0022)")
+        finally:
+            client.close()
+
+    try:
+        await loop.run_in_executor(None, sync_captcha_flow)
+    finally:
+        server_task.cancel()
+        try:
+            await server_task
+        except asyncio.CancelledError:
+            pass
+        if os.path.exists(db_path):
+            os.remove(db_path)
+
+
 if __name__ == "__main__":
     run_crypto_unit_test()
     asyncio.run(run_integration_tests())
+    asyncio.run(run_qq2006_captcha_test())
     print("\nALL TESTS PASSED!")
